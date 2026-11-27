@@ -3,8 +3,14 @@ Management Guidance vs Actuals scorecard."""
 import hashlib
 import json
 import re
+from collections import OrderedDict
+from threading import Lock
+from urllib.parse import urlsplit
+
+import httpx
 
 from . import cache, llm, rag
+from .http import client
 
 VIEWS = {
     "business": "Business snapshot: what the company does, its segments and revenue mix, key operating metrics.",
@@ -17,6 +23,28 @@ VIEWS = {
     "risks": "Key financial and business risks disclosed or discussed by management.",
 }
 NUMERIC_HINT = re.compile(r"revenue|margin|profit|pat|ebitda|growth|debt|cash|ratio|roe|roce|eps|sales|number|trajectory|financial|balance|quarter|year", re.I)
+UPDATE_GUIDES = {
+    "results": "Explain which figures changed and which periods they cover. Avoid comparisons across different reporting bases.",
+    "management_change": "State who is joining or leaving, their role, the effective date, and any named successor.",
+    "litigation": "Explain the order. Distinguish a demand from money paid. State a financial impact or next step only if disclosed.",
+    "M&A": "Explain the deal and distinguish proposed, approved, and completed steps.",
+    "dividend": "Distinguish a proposed dividend from an approved one. Give the amount per share and record date if disclosed.",
+    "credit_rating": "State the rating action, the instrument affected, and the outlook if disclosed.",
+    "market": "Explain what moved. Do not infer a cause from price or volume.",
+}
+FILING_HOSTS = {"nsearchives.nseindia.in", "nsearchives.nseindia.com", "archives.nseindia.com", "www.bseindia.com"}
+RECENT_UPDATES: OrderedDict[tuple[str, str], dict] = OrderedDict()
+UPDATES_LOCK = Lock()
+
+
+def remember_updates(items: list[dict]) -> None:
+    with UPDATES_LOCK:
+        for item in reversed(items):
+            key = (item["symbol"], item["id"])
+            RECENT_UPDATES[key] = item
+            RECENT_UPDATES.move_to_end(key)
+        while len(RECENT_UPDATES) > 4096:
+            RECENT_UPDATES.popitem(last=False)
 
 
 def _source_entry(sid: str, ch: dict, d: dict) -> dict:
@@ -42,7 +70,7 @@ def gather(idx: dict, query: str, k: int = 8, include_tables: bool = True) -> tu
 def _block(sources, chunks) -> str:
     parts = []
     for s, ch in zip(sources, chunks):
-        loc = f"p.{s['page']}" if s["page"] else "table"
+        loc = f"p.{s['page']}" if s["page"] else s["kind"]
         parts.append(f"[{s['id']}] {s['title']} ({loc})\n{ch['text']}")
     return "\n\n".join(parts)
 
@@ -69,13 +97,83 @@ def _extractive(question: str, sources: list[dict], chunks: list[dict] | None = 
         findings.append({"text": txt, "kind": "reported", "sources": [s["id"]]})
     return {
         "mode": "extractive",
-        "answer": "AI reasoning is not configured on this server, so FINN is showing the most relevant passages "
-                  "from the company's primary documents instead of a synthesised answer.",
+        "answer": "Here are the passages most relevant to your question.",
         "findings": findings, "verdict": None, "not_found": [], "terms": terms,
     }
 
 
-def answer(sym: str, question: str, history: list[dict], view: str | None = None) -> dict:
+def _filing_chunks(url: str, query: str) -> list[dict]:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.hostname not in FILING_HOSTS or parsed.port not in (None, 443):
+            return []
+        pages = cache.get("pdf_pages", url)
+        if pages is None:
+            data = bytearray()
+            with client.stream("GET", url, timeout=5, follow_redirects=False, headers={"Referer": "https://www.bseindia.com/"}) as response:
+                response.raise_for_status()
+                for part in response.iter_bytes():
+                    if len(data) + len(part) > rag.MAX_PDF_BYTES:
+                        return []
+                    data.extend(part)
+            pages = rag.pdf_pages(url, data=bytes(data))
+    except (ValueError, RuntimeError, OSError, httpx.HTTPError):
+        return []
+    terms = {term for term in rag._expand(query) if len(term) > 3}
+    chunks = rag._chunks({"id": "update"}, pages)
+
+    def score(chunk):
+        text = chunk["text"].lower()
+        return sum(term in text for term in terms)
+
+    return sorted(chunks, key=score, reverse=True)[:4]
+
+
+def _answer_update(sym: str, question: str, update_id: str, history: list[dict]) -> dict:
+    with UPDATES_LOCK:
+        item = RECENT_UPDATES.get((sym, update_id))
+    if item is None:
+        raise LookupError("This update is unavailable. Reopen it from PUSH.")
+    if item.get("simulated"):
+        return {"mode": "none", "answer": "This is a simulated update. There is no original filing to check.",
+                "findings": [], "sources": [], "not_found": []}
+
+    is_market = item.get("kind") == "market"
+    category = "market" if is_market else item.get("category")
+    guide = UPDATE_GUIDES.get(category, "Explain what the company announced and any dates or next steps it disclosed.")
+    hint = ("Begin with what happened. Use evidence for this update only. Label exchange summaries as summaries "
+            "and say which details are missing. " + guide)
+    url = item.get("url") or ""
+    if not url.startswith("https://"):
+        return {"mode": "none", "answer": "A source is unavailable for this update.", "findings": [], "sources": [], "not_found": []}
+    key = json.dumps(["update", sym, update_id, question, history[-6:], llm.enabled()], sort_keys=True)
+    hit = cache.get("research", key, ttl=3600)
+    if hit:
+        return {**hit, "cached": True}
+
+    chunks = [] if is_market else _filing_chunks(url, f"{question} {guide}")
+    sources = [_source_entry(f"S{i}", chunk, {"url": url, "title": "Original filing", "kind": "filing"})
+               for i, chunk in enumerate(chunks, 1)]
+    if is_market:
+        summary, title = item["title"], "Market data"
+    else:
+        summary = item.get("summary") or (item.get("title") if not sources else None)
+        title = (item.get("summary_source") or "Exchange announcement summary") if item.get("summary") else "Exchange announcement title"
+    if summary:
+        sources.append({"id": f"S{len(sources) + 1}", "title": title, "kind": "summary",
+                        "url": url, "page": None, "snippet": summary[:1500]})
+        chunks.append({"text": summary[:1500]})
+
+    if not sources:
+        return {"mode": "none", "answer": "I couldn’t read a source for this update.",
+                "findings": [], "sources": [], "not_found": []}
+    out = _compose_answer(item.get("company") or sym, question, history, sources, chunks, hint)
+    return cache.put("research", key, out)
+
+
+def answer(sym: str, question: str, history: list[dict], view: str | None = None, *, update_id: str | None = None) -> dict:
+    if update_id:
+        return _answer_update(sym, question.strip(), update_id, history)
     idx = rag.get_index(sym) or rag.build_index(sym)
     q = question.strip()
     view_hint = VIEWS.get(view or "", "")
@@ -90,13 +188,17 @@ def answer(sym: str, question: str, history: list[dict], view: str | None = None
         res = {"mode": "none", "answer": "Not found in sources.", "findings": [], "verdict": None,
                "not_found": [q], "sources": sources}
         return res
+    out = _compose_answer(idx["company"]["name"], q, history, sources, chunks, view_hint)
+    return cache.put("research", key, out)
+
+
+def _compose_answer(company: str, q: str, history: list[dict], sources: list[dict], chunks: list[dict], view_hint: str) -> dict:
     if llm.enabled():
         try:
-            out = llm.research_answer(idx["company"]["name"], q, history or [], _block(sources, chunks), view_hint)
+            out = llm.research_answer(company, q, history or [], _block(sources, chunks), view_hint)
             out["mode"] = "ai"
-        except Exception as e:
+        except Exception:
             out = _extractive(q, sources, chunks)
-            out["answer"] = f"AI call failed ({type(e).__name__}); showing retrieved passages instead."
     else:
         out = _extractive(q, sources, chunks)
     valid = {s["id"] for s in sources}
@@ -108,7 +210,7 @@ def answer(sym: str, question: str, history: list[dict], view: str | None = None
         cited |= set(f["sources"])
     out["sources"] = [s for s in sources if s["id"] in cited] or sources
     out["model"] = llm.config.STRONG_MODEL if out["mode"] == "ai" else None
-    return cache.put("research", key, out)
+    return out
 
 
 # ---------------------------------------------------------------- deterministic cards
@@ -140,9 +242,11 @@ def snapshot(sym: str) -> dict:
     opm = _row(q, "OPM %", "Financing Margin %")
     if rev and q.get("periods"):
         out["latest_quarter"] = {"period": q["periods"][-1], "revenue": rev[-1], "pat": pat[-1] if pat else None,
+                                 "basis": "Consolidated" if "/consolidated" in c["url"] else "Standalone",
+                                 "revenue_label": "Sales" if q.get("rows", {}).get("Sales") else "Revenue",
                                  "opm": opm[-1] if opm else None,
-                                 "revenue_yoy": round((rev[-1] / rev[-5] - 1) * 100, 1) if len(rev) > 4 and rev[-5] else None,
-                                 "pat_yoy": round((pat[-1] / pat[-5] - 1) * 100, 1) if pat and len(pat) > 4 and pat[-5] else None}
+                                 "revenue_yoy": round((rev[-1] / rev[-5] - 1) * 100, 1) if len(rev) > 4 and rev[-1] is not None and (rev[-5] or 0) > 0 else None,
+                                 "pat_yoy": round((pat[-1] / pat[-5] - 1) * 100, 1) if pat and len(pat) > 4 and pat[-1] is not None and (pat[-5] or 0) > 0 else None}
         out["quarters"] = {"periods": q["periods"][-8:], "revenue": rev[-8:], "pat": (pat or [])[-8:], "opm": (opm or [])[-8:]}
     arev, apat, aopm = _row(a, "Sales", "Revenue"), _row(a, "Net Profit"), _row(a, "OPM %", "Financing Margin %")
     if arev and a.get("periods"):

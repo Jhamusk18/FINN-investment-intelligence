@@ -118,9 +118,8 @@ export default function FeedCard({ it, compact = false }) {
   const investigate = () => nav('/pull', {
     state: {
       symbol: it.symbol, name: it.company,
-      question: it.category === 'results' ? `What drove the ${it.details?.quarter || 'latest'} results, and how do they compare with management guidance?`
-        : it.category === 'management_change' ? `What has management said about leadership and strategy continuity?`
-          : `Explain this development and its likely financial impact: "${it.title}"`,
+      update: { id: it.id, title: headline(it), category: it.category, label: it.category_label,
+        url: it.url, simulated: it.simulated, isMarket: it.kind === 'market' },
     },
   })
   return (

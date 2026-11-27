@@ -78,6 +78,7 @@ def _thresholds(vol: float | None, px: float | None, material: str | None, overr
 def digest(vol: float | None = None, px: float | None = None, material: str | None = None, overrides: str | None = None,
            window: str | None = None, priority: str | None = None, companies: str | None = None, categories: str | None = None):
     d = push.digest(_thresholds(vol, px, material, overrides))
+    research.remember_updates(d["items"])
     # Optional server-side filtering (the app filters client-side from the full 30-day set).
     items = d["items"]
     if window:
@@ -155,6 +156,7 @@ class Ask(BaseModel):
     question: str
     history: list[dict] = []
     view: str | None = None
+    update_id: str | None = None
 
 
 @app.post("/api/research")
@@ -164,7 +166,7 @@ def ask(body: Ask):
         raise HTTPException(400, "empty question")
     q = body.question.strip() or research.VIEWS.get(body.view or "", "")
     try:
-        return research.answer(sym, q, body.history, body.view)
+        return research.answer(sym, q, body.history, body.view, update_id=body.update_id)
     except LookupError as e:
         raise HTTPException(404, str(e))
 

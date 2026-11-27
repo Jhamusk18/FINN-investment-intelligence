@@ -83,8 +83,8 @@ def _pdf_pages(url: str, data: bytes | None = None) -> list[list]:
     return cache.put("pdf_pages", key, pages)
 
 
-def pdf_pages(url: str) -> list[list]:
-    return _pdf_pages(url)
+def pdf_pages(url: str, *, data: bytes | None = None) -> list[list]:
+    return _pdf_pages(url, data)
 
 
 def _chunks(doc: dict, pages: list[list]) -> list[dict]:

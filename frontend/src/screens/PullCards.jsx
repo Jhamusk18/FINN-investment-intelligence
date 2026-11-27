@@ -31,8 +31,8 @@ export function WithCites({ text, sources }) {
 export function SourcesList({ sources }) {
   if (!sources?.length) return null
   return (
-    <div className="mt-3 border-t border-line pt-2.5">
-      <div className="flex items-center gap-1.5 text-[14px] font-bold text-forest"><FileText size={15} /> Sources Cited</div>
+    <details className="mt-3 border-t border-line pt-2">
+      <summary className="min-h-8 cursor-pointer text-[12px] font-semibold text-forest">Sources · {sources.length}</summary>
       <div className="mt-2 space-y-1.5">
         {sources.map((s) => (
           <a key={s.id} href={s.url} target="_blank" rel="noreferrer" className="flex items-center gap-2 rounded-lg bg-mint px-2.5 py-2 text-[12.5px] text-navy">
@@ -43,7 +43,7 @@ export function SourcesList({ sources }) {
           </a>
         ))}
       </div>
-    </div>
+    </details>
   )
 }
 
@@ -54,7 +54,7 @@ export function AnswerBody({ r, onSave, saved }) {
         <span className="text-[15px] font-extrabold text-forest">FINN:</span>
         <div className="flex items-center gap-1.5">
           <span className={`pill ${r.mode === 'ai' ? 'bg-mint text-forest' : 'bg-[#FFF6E0] text-md-fg'}`}>
-            {r.mode === 'ai' ? 'AI · grounded' : r.mode === 'extractive' ? 'Evidence only · AI off' : 'No evidence'}
+            {r.mode === 'ai' ? 'AI answer' : r.mode === 'extractive' ? 'From the sources' : 'Not found in sources'}
           </span>
           {onSave && (
             <button onClick={onSave} aria-label="Save research" className="text-forest">{saved ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</button>
